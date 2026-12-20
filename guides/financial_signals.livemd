@@ -220,7 +220,7 @@ m_zoom = 1024
 f1_norm = (1 / 400) / 0.5   # lower bound (400-day period)
 f2_norm = (1 / 150) / 0.5   # upper bound (150-day period)
 
-zoom = NxSignal.zoom_fft(returns_ac, f1_norm, f2_norm, m: m_zoom)
+zoom = NxSignal.zoom_fft(returns_ac, f1_norm, f2_norm, output_length: m_zoom)
 zoom_power = zoom |> Nx.abs() |> Nx.pow(2) |> Nx.to_flat_list()
 
 # Frequency axis for the zoom output (in cycles/day)
