@@ -159,7 +159,7 @@ m = 512
 f1_norm = 45.0 / fs
 f2_norm = 55.0 / fs
 
-zoom_result = NxSignal.zoom_fft(x2, f1_norm, f2_norm, m: m)
+zoom_result = NxSignal.zoom_fft(x2, f1_norm, f2_norm, output_length: m)
 zoom_amps   = Nx.abs(zoom_result)
 
 zoom_data =
@@ -263,14 +263,14 @@ h = Nx.tensor([1.0, 2.0, 3.0, 2.0, 1.0]) |> Nx.divide(9.0)
 m = 200
 
 # Unit-circle response (standard DFT)
-hz_unit = NxSignal.czt(h, m: m)
+hz_unit = NxSignal.czt(h, output_length: m)
 
 # Outer circle: radius r = 1.5, starting at angle 0
 r = 1.5
 a = Nx.complex(r, 0.0)
 w = Nx.complex(:math.cos(-2 * :math.pi() / m), :math.sin(-2 * :math.pi() / m))
 
-hz_outer = NxSignal.czt(h, m: m, a: a, w: w)
+hz_outer = NxSignal.czt(h, output_length: m, contour_start: a, contour_ratio: w)
 
 angles = Nx.linspace(0, 360, n: m, endpoint: false, type: {:f, 64}) |> Nx.to_flat_list()
 
@@ -305,9 +305,9 @@ where the filter's poles and zeros have most influence.
 | Function                             | What it does                                                        |
 | ------------------------------------ | ------------------------------------------------------------------- |
 | `NxSignal.czt(x)`                    | Generalised DFT on any spiral contour; defaults to the standard DFT |
-| `NxSignal.czt(x, m: m, a: a, w: w)`  | $M$-point evaluation at $z_k = A \, W^{-k}$                         |
+| `NxSignal.czt(x, output_length: m, contour_start: a, contour_ratio: w)` | $M$-point evaluation at $z_k = A \, W^{-k}$                         |
 | `NxSignal.zoom_fft(x, f1, f2)`       | High-resolution spectrum over normalised $[f_1, f_2]$               |
-| `NxSignal.zoom_fft(x, f1, f2, m: m)` | Same with an explicit output bin count                              |
+| `NxSignal.zoom_fft(x, f1, f2, output_length: m)` | Same with an explicit output bin count                              |
 
 Both functions return complex tensors; use `Nx.abs/1` for magnitude and
 `Nx.phase/1` for phase.
