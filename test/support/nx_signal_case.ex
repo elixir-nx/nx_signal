@@ -22,7 +22,8 @@ defmodule NxSignal.Case do
     :filters,
     :waveforms,
     :peak_finding,
-    :transforms
+    :transforms,
+    :lti
   ]
 
   def validate_doc_metadata(module) do

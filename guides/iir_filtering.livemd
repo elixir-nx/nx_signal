@@ -1,0 +1,294 @@
+# IIR Filtering
+
+```elixir
+Mix.install([
+  {:nx_signal, path: Path.join(__DIR__, "..")},
+  {:kino_vega_lite, "~> 0.1"},
+  {:tucan, "~> 0.5"}
+])
+```
+
+## Feedback filters
+
+An FIR filter, such as one designed with `NxSignal.Filters.firwin/3`, computes each output from a finite window of inputs: it is a convolution. An IIR (infinite impulse response) filter also feeds back its own past outputs:
+
+$$
+a_0 y[n] = \sum_{k=0}^{M} b_k x[n-k] - \sum_{k=1}^{N} a_k y[n-k]
+$$
+
+The feedback lets a handful of coefficients do what an FIR filter needs hundreds of taps for. It also makes the filter recursive, so it can ring, and blow up if its poles leave the unit circle.
+
+nx_signal applies IIR filters with `NxSignal.Filters.lfilter/4` (numerator `b`, denominator `a`) and `NxSignal.Filters.sosfilt/3` (a cascade of second-order sections). Both use direct form II transposed, as scipy does, so their states mean the same as scipy's `zi`.
+
+## A one-pole smoother
+
+The simplest IIR filter mixes each input with the previous output:
+
+$$
+y[n] = \alpha\, x[n] + (1 - \alpha)\, y[n-1]
+$$
+
+so `b = [α]` and `a = [1, -(1 - α)]`. It is an exponential moving average, with one coefficient doing the work of a long averaging window.
+
+```elixir
+n = 400
+{noise, _key} = Nx.Random.normal(Nx.Random.key(42), 0.0, 0.3, shape: {n})
+step = Nx.select(Nx.greater_equal(Nx.iota({n}), 100), 1.0, 0.0)
+noisy_step = Nx.add(step, noise)
+
+alpha = 0.05
+smoothed = NxSignal.Filters.lfilter(Nx.tensor([alpha]), Nx.tensor([1.0, -(1 - alpha)]), noisy_step)
+
+samples = Enum.to_list(0..(n - 1))
+
+input_points =
+  Enum.zip_with(samples, Nx.to_flat_list(noisy_step), fn i, y ->
+    %{sample: i, value: y, signal: "input"}
+  end)
+
+smoothed_points =
+  Enum.zip_with(samples, Nx.to_flat_list(smoothed), fn i, y ->
+    %{sample: i, value: y, signal: "smoothed"}
+  end)
+
+Tucan.lineplot(input_points ++ smoothed_points, "sample", "value")
+|> Tucan.color_by("signal")
+|> Tucan.set_title("One-pole smoother, α = 0.05")
+|> Tucan.set_width(680)
+|> Tucan.set_height(260)
+```
+
+## A biquad
+
+A second-order filter, a *biquad*, has three numerator and three denominator coefficients. Its two poles can be complex, so it can resonate. Here is the classic low-pass from Robert Bristow-Johnson's *Audio EQ Cookbook*, at 500 Hz for a sample rate of 8 kHz, built by hand. `lfilter` divides by `a[0]` itself.
+
+```elixir
+fs = 8000.0
+
+biquad_lowpass = fn f0, q ->
+  w0 = 2 * :math.pi() * f0 / fs
+  alpha = :math.sin(w0) / (2 * q)
+  cos_w0 = :math.cos(w0)
+
+  b = Nx.tensor([(1 - cos_w0) / 2, 1 - cos_w0, (1 - cos_w0) / 2])
+  a = Nx.tensor([1 + alpha, -2 * cos_w0, 1 - alpha])
+  {b, a}
+end
+```
+
+The frequency response is the spectrum of the impulse response. Filter a unit impulse, then take `Nx.rfft` of the result, which returns the bins from DC to Nyquist. The low-pass has a zero at Nyquist, so the magnitude is floored at $10^{-6}$ (−120 dB) before taking the logarithm.
+
+```elixir
+fft_length = 1024
+impulse = NxSignal.Waveforms.unit_impulse({fft_length})
+frequencies = Enum.map(0..div(fft_length, 2), &(&1 * fs / fft_length))
+
+response = fn {b, a}, label ->
+  magnitude_db =
+    NxSignal.Filters.lfilter(b, a, impulse)
+    |> Nx.rfft()
+    |> Nx.abs()
+    |> Nx.max(1.0e-6)
+    |> Nx.log()
+    |> Nx.multiply(20 / :math.log(10))
+    |> Nx.to_flat_list()
+
+  Enum.zip_with(frequencies, magnitude_db, fn f, db -> %{frequency: f, db: db, q: label} end)
+end
+
+flat = response.(biquad_lowpass.(500, 0.7071), "Q = 0.707")
+resonant = response.(biquad_lowpass.(500, 5.0), "Q = 5")
+
+Tucan.lineplot(flat ++ resonant, "frequency", "db")
+|> Tucan.color_by("q")
+|> Tucan.Axes.set_x_title("Frequency (Hz)")
+|> Tucan.Axes.set_y_title("Magnitude (dB)")
+|> Tucan.set_title("Biquad low-pass at 500 Hz")
+|> Tucan.set_width(680)
+|> Tucan.set_height(300)
+```
+
+With $Q = 1/\sqrt{2}$ the response is maximally flat (Butterworth). With $Q = 5$ it peaks near the cutoff: the poles have moved towards the unit circle.
+
+## Why second-order sections
+
+A high-order filter written as one `(b, a)` pair is numerically fragile. Its poles are the roots of a long polynomial, and rounding the coefficients to `f32` can move them a long way. Below is an 8th-order Butterworth low-pass at 5% of Nyquist, with coefficients from scipy's `butter(8, 0.05)` (nx_signal's filter design functions are still to come). It is given both as one `(b, a)` pair and as four second-order sections (`output="sos"`). The coefficients stay as lists until we choose a type: once a list becomes an `f32` tensor it has been rounded, and converting that tensor to `f64` doesn't bring the lost digits back.
+
+```elixir
+b8_coefficients =
+  [
+    9.835591130971311e-10, 7.868472904777049e-09, 2.753965516671967e-08,
+    5.507931033343934e-08, 6.884913791679918e-08, 5.507931033343934e-08,
+    2.753965516671967e-08, 7.868472904777049e-09, 9.835591130971311e-10
+  ]
+
+a8_coefficients =
+  [
+    1.0, -7.1949243584232745, 22.68506299943664, -40.93508346568443, 46.23642584093399,
+    -33.471920313990374, 15.165671058595017, -3.9317654914649003, 0.44653398238846237
+  ]
+
+sos8_coefficients =
+  [
+    [9.835591130971311e-10, 1.9671182261942623e-09, 9.835591130971311e-10, 1.0,
+     -1.712612853373883, 0.733960788017339],
+    [1.0, 2.0, 1.0, 1.0, -1.7480118932421906, 0.7698010813703797],
+    [1.0, 2.0, 1.0, 1.0, -1.81742377699325, 0.8400781929835782],
+    [1.0, 2.0, 1.0, 1.0, -1.9168758348139512, 0.9407699332148902]
+  ]
+b8 = Nx.tensor(b8_coefficients)
+a8 = Nx.tensor(a8_coefficients)
+sos8 = Nx.tensor(sos8_coefficients)
+```
+
+A low-pass with unit DC gain should settle at 1 for a step input. Rounded to `f32`, the `(b, a)` pair has a pole at radius about 1.02, outside the unit circle, and its output grows without bound. The same filter as sections in `f32`, and the `(b, a)` pair in `f64`, both settle at 1.
+
+```elixir
+step = Nx.broadcast(1.0, {600})
+
+%{
+  "(b, a) in f32" => NxSignal.Filters.lfilter(b8, a8, step)[-1] |> Nx.to_number(),
+  "(b, a) in f64" =>
+    NxSignal.Filters.lfilter(
+      Nx.tensor(b8_coefficients, type: :f64),
+      Nx.tensor(a8_coefficients, type: :f64),
+      Nx.as_type(step, :f64)
+    )[-1]
+    |> Nx.to_number(),
+  "sos in f32" => NxSignal.Filters.sosfilt(sos8, step)[-1] |> Nx.to_number()
+}
+```
+
+Each section is a biquad, whose two poles depend on only two coefficients, so rounding barely moves them. Multiplying the sections back out gives the `(b, a)` pair again:
+
+```elixir
+{_b_from_sos, a_from_sos} = NxSignal.LTI.sos2tf(Nx.tensor(sos8_coefficients, type: :f64))
+Nx.subtract(a_from_sos, Nx.tensor(a8_coefficients, type: :f64)) |> Nx.abs() |> Nx.reduce_max()
+```
+
+`NxSignal.LTI.zpk2sos/4` builds the sections from zeros, poles and a gain, pairing each pole with its nearest zeros as scipy does. **Use second-order sections for anything above order 4 or so.**
+
+## The scan, and `f32` precision
+
+A recursive filter looks inherently sequential, but each step is an affine map of the filter's state, $z \mapsto A z + B x[n]$. Composing affine maps is associative, so a *parallel prefix scan* computes every state in $O(\log n)$ depth instead of $n$ steps. That is how `sosfilt/3` runs by default (`method: :scan`), which suits GPUs and long signals. `method: :sequential` runs a plain loop over the samples instead.
+
+The scan multiplies each section's state matrix by itself over long spans of the signal. In `f64` this changes nothing measurable. In `f32`, for poles close to $z = 1$ (a cutoff far below the sample rate), the scan's error is a few times a loop's. Here is a 4th-order low-pass at 0.2% of Nyquist (about 44 Hz at 44.1 kHz), from scipy's `butter(4, 0.002, output="sos")`, filtering noise. The reference is a sequential loop in `f64` with the exact coefficients, so the `f32` errors include the coefficients' rounding:
+
+```elixir
+sos_low_coefficients =
+  [
+    [9.66139663398867e-11, 1.932279326797734e-10, 9.66139663398867e-11, 1.0,
+     -1.9884180173746582, 0.9884572678187328],
+    [1.0, 2.0, 1.0, 1.0, -1.9951632412838627, 0.9952026248755107]
+  ]
+
+sos_low = Nx.tensor(sos_low_coefficients)
+sos_low_f64 = Nx.tensor(sos_low_coefficients, type: :f64)
+
+{noise, _key} = Nx.Random.normal(Nx.Random.key(0), shape: {44_100}, type: :f64)
+
+reference = NxSignal.Filters.sosfilt(sos_low_f64, noise, method: :sequential)
+
+max_error = fn y ->
+  y |> Nx.as_type(:f64) |> Nx.subtract(reference) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+end
+
+noise_f32 = Nx.as_type(noise, :f32)
+
+%{
+  "peak output" => reference |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number(),
+  "f32 scan" => max_error.(NxSignal.Filters.sosfilt(sos_low, noise_f32)),
+  "f32 sequential" => max_error.(NxSignal.Filters.sosfilt(sos_low, noise_f32, method: :sequential)),
+  "f64 scan" => max_error.(NxSignal.Filters.sosfilt(sos_low_f64, noise))
+}
+```
+
+For cutoffs this low, filter in `f64`, or use `method: :sequential` in `f32`.
+
+`lfilter/4` defaults to `method: :sequential`. A single `(b, a)` pair above order 2 has a badly conditioned state matrix, and scanning it loses all accuracy, even in `f64` and for stable filters. This is one more reason to scan high-order filters as sections.
+
+## Filtering in blocks
+
+Audio usually arrives in blocks. Pass `:initial_state` and the result is `{y, final_state}`: feed each block's final state into the next, and the blocks join up exactly. The state has one row of two values per section.
+
+```elixir
+{signal, _key} = Nx.Random.normal(Nx.Random.key(7), shape: {1000})
+blocks = Enum.map(0..3, &signal[(&1 * 250)..(&1 * 250 + 249)])
+zero_state = Nx.broadcast(0.0, {4, 2})
+
+{filtered_blocks, _state} =
+  Enum.map_reduce(blocks, zero_state, fn block, state ->
+    NxSignal.Filters.sosfilt(sos8, block, initial_state: state)
+  end)
+
+Nx.concatenate(filtered_blocks)
+|> Nx.subtract(NxSignal.Filters.sosfilt(sos8, signal))
+|> Nx.abs()
+|> Nx.reduce_max()
+```
+
+Starting from a zero state makes the filter's output start from zero, which gives a transient when the signal has an offset. `NxSignal.Filters.lfilter_zi/2` gives the state for which a unit step is already settled; scaled by the first sample, it removes the transient.
+
+```elixir
+{b, a} = biquad_lowpass.(200, 0.7071)
+{wobble, _key} = Nx.Random.normal(Nx.Random.key(3), 0.0, 0.05, shape: {200})
+offset_signal = Nx.add(wobble, 2.0)
+
+from_zero = NxSignal.Filters.lfilter(b, a, offset_signal)
+
+{from_steady_state, _state} =
+  NxSignal.Filters.lfilter(b, a, offset_signal,
+    initial_state: Nx.multiply(NxSignal.Filters.lfilter_zi(b, a), offset_signal[0])
+  )
+
+samples = Enum.to_list(0..199)
+
+zero_points =
+  Enum.zip_with(samples, Nx.to_flat_list(from_zero), fn i, y ->
+    %{sample: i, value: y, start: "zero state"}
+  end)
+
+steady_points =
+  Enum.zip_with(samples, Nx.to_flat_list(from_steady_state), fn i, y ->
+    %{sample: i, value: y, start: "lfilter_zi"}
+  end)
+
+Tucan.lineplot(zero_points ++ steady_points, "sample", "value")
+|> Tucan.color_by("start")
+|> Tucan.set_title("Start-up transient")
+|> Tucan.set_width(680)
+|> Tucan.set_height(260)
+```
+
+## Many channels at once
+
+Every axis except the filter axis (`:axis`, the last by default) is a batch axis, so a multichannel signal is filtered in one call:
+
+```elixir
+{channels, _key} = Nx.Random.normal(Nx.Random.key(11), shape: {8, 2000})
+NxSignal.Filters.sosfilt(sos8, channels) |> Nx.shape()
+```
+
+To give each channel its own filter, vectorize the sections and the signal along the same axis. Here two channels are filtered by two different low-passes:
+
+```elixir
+two_filters = Nx.stack([sos8, Nx.concatenate([sos_low, sos_low])])
+
+NxSignal.Filters.sosfilt(Nx.vectorize(two_filters, :channel), Nx.vectorize(channels[0..1], :channel))
+|> Nx.devectorize()
+|> Nx.shape()
+```
+
+With different axis names, every filter is applied to every signal instead.
+
+## Summary
+
+| Task                                           | Function                        |
+| ---------------------------------------------- | ------------------------------- |
+| Apply a filter given as sections (recommended) | `NxSignal.Filters.sosfilt/3`    |
+| Apply a filter given as `(b, a)`               | `NxSignal.Filters.lfilter/4`    |
+| Start without a transient                      | `NxSignal.Filters.lfilter_zi/2` |
+| Zeros, poles and gain to sections              | `NxSignal.LTI.zpk2sos/4`        |
+| Zeros, poles and gain to `(b, a)`              | `NxSignal.LTI.zpk2tf/4`         |
+| Sections to `(b, a)`                           | `NxSignal.LTI.sos2tf/1`         |
+| `(b, a)` to state space                        | `NxSignal.LTI.tf2ss/2`          |
