@@ -15,7 +15,7 @@ defmodule NxSignal.MixProject do
       docs: docs(),
       name: "NxSignal",
       description: "Digital Signal Processing extension for Nx",
-      package: package(),
+      package: package()
     ]
   end
 
@@ -40,6 +40,7 @@ defmodule NxSignal.MixProject do
       before_closing_body_tag: &before_closing_body_tag/1,
       extras: [
         "guides/filtering.livemd",
+        "guides/iir_filtering.livemd",
         "guides/spectrogram.livemd"
       ],
       groups_for_extras: [
@@ -49,7 +50,8 @@ defmodule NxSignal.MixProject do
         "Functions: Time-Frequency": &(&1[:type] == :time_frequency),
         "Functions: Windowing": &(&1[:type] == :windowing),
         "Functions: Filters": &(&1[:type] == :filters),
-        "Functions: Waveforms": &(&1[:type] == :waveforms)
+        "Functions: Waveforms": &(&1[:type] == :waveforms),
+        "Functions: LTI conversions": &(&1[:type] == :lti)
       ]
     ]
   end

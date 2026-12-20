@@ -301,4 +301,344 @@ defmodule NxSignal.Filters do
     res = (t - l_mean) * (1 - noise / l_var)
     Nx.select(l_var < noise, l_mean, res + l_mean)
   end
+
+  @doc ~S"""
+  Filters `x` with a cascade of second-order sections (biquads).
+
+  `sos` has shape `{l, 6}`, each row `[b0, b1, b2, a0, a1, a2]`, as
+  returned by `NxSignal.LTI.zpk2sos/4`. Each section is normalised by its
+  `a0`. Second-order sections are the numerically robust way to apply an
+  IIR filter of any order; prefer them to `lfilter/4` above order 4 or so,
+  especially in `f32`.
+
+  Each section runs in direct form II transposed, as scipy's `sosfilt`.
+
+  ## Options
+
+    * `:axis` - the axis to filter along. The other axes are treated as
+      batch dimensions. Defaults to `-1`.
+
+    * `:initial_state` - the initial state of each section, with shape
+      `{l, ...}` where `...` is the shape of `x` with the filter axis
+      replaced by `2`. When given, the result is `{y, final_state}`, so a
+      long signal can be filtered in blocks by passing each block's final
+      state to the next.
+
+    * `:method` - `:scan` (the default) computes the recursion with a
+      parallel prefix scan over the signal, in `O(log n)` depth.
+      `:sequential` runs it one sample at a time in a `while` loop, as
+      scipy does. See "Precision" below.
+
+  The output type is the floating merge of the types of `x`, `sos` and the
+  initial state. `sos` may be vectorized: with the same vectorized axes as
+  `x`, each signal gets its own filter.
+
+  An unstable filter (a pole outside the unit circle) is not detected: its
+  output diverges and becomes non-finite, as in scipy.
+
+  ## Precision
+
+  The scan multiplies each section's state matrix by itself over long
+  spans of the signal, where a loop only applies it once per sample. In `f64` the
+  two agree closely. In `f32`, when the poles are close to $z = 1$ (a low
+  cutoff relative to the sample rate), the scan's error is a few times a
+  loop's: over a second of noise at 44.1 kHz, about 2× for a 220 Hz
+  Butterworth low-pass and 6× at 44 Hz. Use `f64`, or `method: :sequential`,
+  for very low cutoffs.
+
+  ## Examples
+
+      iex> sos = Nx.tensor([[1.0, 0.0, 0.0, 1.0, -0.5, 0.0]])
+      iex> NxSignal.Filters.sosfilt(sos, Nx.tensor([1.0, 0.0, 0.0, 0.0]))
+      #Nx.Tensor<
+        f32[4]
+        [1.0, 0.5, 0.25, 0.125]
+      >
+
+  Filtering in two blocks gives the same output as filtering in one:
+
+      iex> sos = Nx.tensor([[1.0, 0.0, 0.0, 1.0, -0.5, 0.0]])
+      iex> {y, state} = NxSignal.Filters.sosfilt(sos, Nx.tensor([1.0, 0.0]), initial_state: Nx.tensor([[0.0, 0.0]]))
+      iex> y
+      #Nx.Tensor<
+        f32[2]
+        [1.0, 0.5]
+      >
+      iex> {y, _state} = NxSignal.Filters.sosfilt(sos, Nx.tensor([0.0, 0.0]), initial_state: state)
+      iex> y
+      #Nx.Tensor<
+        f32[2]
+        [0.25, 0.125]
+      >
+  """
+  @doc type: :filters
+  deftransform sosfilt(sos, x, opts \\ []) do
+    opts = Keyword.validate!(opts, [:initial_state, axis: -1, method: :scan])
+    method = validate_method!(opts[:method])
+
+    num_sections =
+      case Nx.shape(sos) do
+        {num_sections, 6} ->
+          num_sections
+
+        shape ->
+          raise ArgumentError, "sos must have shape {sections, 6}, got: #{inspect(shape)}"
+      end
+
+    type = filter_type([sos, x, opts[:initial_state]])
+    axis = Nx.axis_index(x, opts[:axis])
+    state = initial_state(opts[:initial_state], [num_sections], x, axis, 2, type)
+
+    {y, final_state} =
+      filter_along_axis(Nx.as_type(x, type), axis, state, [Nx.as_type(sos, type)], 1, fn
+        [sos], x, state -> sosfilt_n(sos, x, state, method: method)
+      end)
+
+    if opts[:initial_state], do: {y, final_state}, else: y
+  end
+
+  defnp sosfilt_n(sos, x, state, opts) do
+    num_sections = Nx.axis_size(sos, 0)
+
+    {_, y, final_state, _} =
+      while {i = 0, y = x, final_state = state, sos}, i < num_sections do
+        section = sos[i]
+        a0 = section[3]
+
+        {y, section_state} =
+          NxSignal.Internal.df2t_filter(
+            section[0..2] / a0,
+            section[3..5] / a0,
+            y,
+            final_state[i],
+            method: opts[:method]
+          )
+
+        {i + 1, y, Nx.put_slice(final_state, [i, 0], Nx.new_axis(section_state, 0)), sos}
+      end
+
+    {y, final_state}
+  end
+
+  @doc ~S"""
+  Filters `x` with the transfer function `b / a`.
+
+  Computes
+  $$y[n] = \frac{1}{a_0} \left( \sum_{k=0}^{M} b_k x[n-k] - \sum_{k=1}^{N} a_k y[n-k] \right)$$
+  in direct form II transposed, as scipy's `lfilter`. `b` and `a`
+  are 1-D tensors in increasing powers of $z^{-1}$; a shorter one is padded
+  with zeros on the right. `a[0]` must be non-zero.
+
+  A high-order filter given as one `(b, a)` pair is numerically fragile;
+  use `sosfilt/3` above order 4 or so. For an FIR filter (`a = [1]`),
+  `NxSignal.Convolution.convolve/3` is faster.
+
+  ## Options
+
+    * `:axis` - the axis to filter along. The other axes are treated as
+      batch dimensions. Defaults to `-1`.
+
+    * `:initial_state` - the initial state, with the shape of `x` with the
+      filter axis replaced by `max(Nx.size(a), Nx.size(b)) - 1`. When given,
+      the result is `{y, final_state}`. See `lfilter_zi/2` for the state
+      that avoids a start-up transient.
+
+    * `:method` - `:sequential` (the default) runs the recursion one
+      sample at a time in a `while` loop, as scipy does. `:scan` computes it
+      with a parallel prefix scan over the signal, in `O(log n)` depth, and
+      is only reliable up to order 2: it forms powers of the filter's
+      companion matrix, which for higher orders lose all accuracy, even in
+      `f64` and for stable filters. Use `sosfilt/3` to scan a high-order
+      filter.
+
+  The output type is the floating merge of the types of `x`, `b`, `a` and
+  the initial state.
+
+  ## Examples
+
+  An integrator is a running sum:
+
+      iex> NxSignal.Filters.lfilter(Nx.tensor([1.0]), Nx.tensor([1.0, -1.0]), Nx.tensor([1, 2, 3, 4]))
+      #Nx.Tensor<
+        f32[4]
+        [1.0, 3.0, 6.0, 10.0]
+      >
+
+  Starting from `lfilter_zi/2`, scaled by the first sample, a constant
+  input gives a constant output:
+
+      iex> b = Nx.tensor([0.5])
+      iex> a = Nx.tensor([1.0, -0.5])
+      iex> zi = NxSignal.Filters.lfilter_zi(b, a)
+      iex> {y, _state} = NxSignal.Filters.lfilter(b, a, Nx.tensor([2.0, 2.0, 2.0]), initial_state: Nx.multiply(zi, 2.0))
+      iex> y
+      #Nx.Tensor<
+        f32[3]
+        [2.0, 2.0, 2.0]
+      >
+  """
+  @doc type: :filters
+  deftransform lfilter(b, a, x, opts \\ []) do
+    opts = Keyword.validate!(opts, [:initial_state, axis: -1, method: :sequential])
+    method = validate_method!(opts[:method])
+
+    for {name, coeffs} <- [b: b, a: a], Nx.rank(coeffs) != 1 do
+      raise ArgumentError,
+            "#{name} must be a 1-D tensor, got shape: #{inspect(Nx.shape(coeffs))}"
+    end
+
+    type = filter_type([b, a, x, opts[:initial_state]])
+    {b, a} = NxSignal.Internal.normalize_tf(Nx.as_type(b, type), Nx.as_type(a, type))
+    state_size = Nx.axis_size(a, 0) - 1
+    axis = Nx.axis_index(x, opts[:axis])
+    x = Nx.as_type(x, type)
+
+    cond do
+      state_size > 0 ->
+        state = initial_state(opts[:initial_state], [], x, axis, state_size, type)
+
+        {y, final_state} =
+          filter_along_axis(x, axis, state, [b, a], 0, fn
+            [b, a], x, state -> NxSignal.Internal.df2t_filter(b, a, x, state, method: method)
+          end)
+
+        if opts[:initial_state], do: {y, final_state}, else: y
+
+      opts[:initial_state] ->
+        raise ArgumentError,
+              "a pure gain (b and a with one coefficient each) has no state, so :initial_state is not supported"
+
+      true ->
+        Nx.multiply(b[0], x)
+    end
+  end
+
+  @doc ~S"""
+  Computes the initial state of `lfilter/4` for the steady state of a step
+  response.
+
+  With this state, a unit step input gives a constant output from the
+  first sample, with no start-up transient. Scale it by the first sample of
+  the signal before passing it as `:initial_state`. It solves
+  $(I - A)\, z_i = B$, where $(A, B)$ is the filter's state-space form in
+  direct form II transposed, as scipy's `lfilter_zi`.
+
+  A filter with a pole at $z = 1$ has no steady state, and the result is
+  not finite.
+
+  ## Examples
+
+      iex> NxSignal.Filters.lfilter_zi(Nx.tensor([0.5]), Nx.tensor([1.0, -0.5]))
+      #Nx.Tensor<
+        f32[1]
+        [0.5]
+      >
+  """
+  @doc type: :filters
+  defn lfilter_zi(b, a) do
+    {b, a} = lfilter_zi_normalize(b, a)
+    {transition, input_gain} = NxSignal.Internal.df2t_state_space(b, a)
+    state_size = Nx.axis_size(input_gain, 0)
+    Nx.LinAlg.solve(Nx.eye(state_size, type: Nx.type(transition)) - transition, input_gain)
+  end
+
+  deftransformp lfilter_zi_normalize(b, a) do
+    if max(Nx.axis_size(b, 0), Nx.axis_size(a, 0)) == 1 do
+      raise ArgumentError, "a pure gain (b and a with one coefficient each) has no state"
+    end
+
+    type = filter_type([b, a])
+    NxSignal.Internal.normalize_tf(Nx.as_type(b, type), Nx.as_type(a, type))
+  end
+
+  defp validate_method!(method) when method in [:scan, :sequential], do: method
+
+  defp validate_method!(method) do
+    raise ArgumentError, "expected :method to be :scan or :sequential, got: #{inspect(method)}"
+  end
+
+  defp filter_type(tensors) do
+    tensors
+    |> Enum.reject(&is_nil/1)
+    |> Enum.map(&Nx.type/1)
+    |> Enum.reduce(&Nx.Type.merge/2)
+    |> Nx.Type.to_floating()
+  end
+
+  defp initial_state(state, leading, x, axis, state_size, type) do
+    expected = List.to_tuple(leading ++ Tuple.to_list(put_elem(Nx.shape(x), axis, state_size)))
+
+    case state do
+      nil ->
+        Nx.broadcast(Nx.tensor(0, type: type), expected)
+
+      state ->
+        if Nx.shape(state) != expected do
+          raise ArgumentError,
+                ":initial_state must have shape #{inspect(expected)}, got: #{inspect(Nx.shape(state))}"
+        end
+
+        Nx.as_type(state, type)
+    end
+  end
+
+  # Every tensor given to `fun` carries the same vectorized axes,
+  # [condensed_vectors, batch], so their order is known when restoring.
+  defp filter_along_axis(x, axis, state, coeffs, num_leading, fun) do
+    rank = Nx.rank(x)
+    n = Nx.axis_size(x, axis)
+    batch_axes = Enum.reject(0..(rank - 1), &(&1 == axis))
+    perm = batch_axes ++ [axis]
+
+    state_perm =
+      Enum.map(batch_axes, &(&1 + num_leading)) ++
+        Enum.to_list(0..(num_leading - 1)//1) ++ [axis + num_leading]
+
+    batch_shape = Enum.map(batch_axes, &Nx.axis_size(x, &1))
+
+    [x_t, state_t | coeffs] =
+      Nx.broadcast_vectors([
+        Nx.transpose(x, axes: perm),
+        Nx.transpose(state, axes: state_perm) | coeffs
+      ])
+
+    vectorized_axes = x_t.vectorized_axes
+    num_vectors = Enum.reduce(vectorized_axes, 1, fn {_, size}, acc -> size * acc end)
+    batch_size = Enum.reduce(batch_shape, 1, &(&1 * &2))
+    inner_axes = [condensed_vectors: num_vectors, batch: batch_size]
+    state_inner_shape = state_t |> Nx.shape() |> Tuple.to_list() |> Enum.drop(length(batch_shape))
+
+    x_v = Nx.revectorize(x_t, inner_axes, target_shape: {n})
+    state_v = Nx.revectorize(state_t, inner_axes, target_shape: List.to_tuple(state_inner_shape))
+
+    coeffs_v =
+      Enum.map(coeffs, fn c ->
+        c = Nx.revectorize(c, [condensed_vectors: num_vectors], target_shape: Nx.shape(c))
+        [_x, c] = Nx.broadcast_vectors([x_v, c])
+        c
+      end)
+
+    {y_v, final_state_v} = fun.(coeffs_v, x_v, state_v)
+
+    y =
+      y_v
+      |> Nx.revectorize(vectorized_axes, target_shape: List.to_tuple(batch_shape ++ [n]))
+      |> Nx.transpose(axes: inverse_permutation(perm))
+
+    final_state =
+      final_state_v
+      |> Nx.revectorize(vectorized_axes,
+        target_shape: List.to_tuple(batch_shape ++ state_inner_shape)
+      )
+      |> Nx.transpose(axes: inverse_permutation(state_perm))
+
+    {y, final_state}
+  end
+
+  defp inverse_permutation(perm) do
+    perm
+    |> Enum.with_index()
+    |> Enum.sort()
+    |> Enum.map(fn {_, index} -> index end)
+  end
 end
